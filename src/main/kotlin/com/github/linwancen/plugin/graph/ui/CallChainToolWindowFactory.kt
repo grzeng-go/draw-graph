@@ -70,6 +70,8 @@ import javax.swing.Scrollable
 import javax.swing.SpinnerNumberModel
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -158,11 +160,17 @@ private data class SequenceEvent(
     val callerId: String,
     val callerMethod: String,
     val callerParams: String = "",
+    /** Compact first line shown on the diagram. */
     val callerComment: String = "",
+    /** Full comment kept for search, not drawn. */
+    val callerCommentFull: String = "",
     val calleeId: String,
     val calleeMethod: String,
     val calleeParams: String = "",
+    /** Compact first line shown on the diagram. */
     val calleeComment: String = "",
+    /** Full comment kept for search, not drawn. */
+    val calleeCommentFull: String = "",
     val fileUrl: String?,
     val offset: Int,
     val depth: Int,
@@ -560,10 +568,12 @@ private class CallChainContext(
             callerMethod = caller.name,
             callerParams = callableParams(caller),
             callerComment = callableComment(caller),
+            callerCommentFull = callableFullComment(caller),
             calleeId = calleeParticipant.id,
             calleeMethod = callee.name,
             calleeParams = callableParams(callee),
             calleeComment = callableComment(callee),
+            calleeCommentFull = callableFullComment(callee),
             fileUrl = file?.url,
             offset = navigation.textOffset.coerceAtLeast(0),
             depth = depth,
@@ -609,16 +619,21 @@ private class CallChainContext(
 
     /** First clean comment line, used as the compact label beside a method. */
     private fun callableComment(node: CallableNode): String {
+        val first = callableFullComment(node).firstCommentLine()
+            ?: return ""
+        return truncate(first, MAX_COMMENT_LENGTH)
+    }
+
+    /** Complete comment text, kept on the event so search can find any line. */
+    private fun callableFullComment(node: CallableNode): String {
         val method = (node as? CallableNode.Method)?.method ?: return ""
         val comment = commentElementOf(method) ?: return ""
 
         val text = safe { comment.text } ?: return ""
-        val cleaned = safe { CommentUtils.doc(text) }
+        return safe { CommentUtils.doc(text) }
             ?.replace(WHITESPACE, " ")
             ?.trim()
-            ?: return ""
-        val first = cleaned.firstCommentLine() ?: return ""
-        return truncate(first, MAX_COMMENT_LENGTH)
+            ?: ""
     }
 
     private fun String.firstCommentLine(): String? {
@@ -1669,6 +1684,14 @@ private class CallChainPanel(
 
     private val excludedPatternsField = JTextField(32)
 
+    private val searchField = JTextField(20)
+
+    private val searchMatchLabel = JLabel(" ")
+
+    private val prevMatchButton = JButton("上一个")
+
+    private val nextMatchButton = JButton("下一个")
+
     private companion object {
 
         const val KEY_PROJECT_ONLY =
@@ -1717,6 +1740,38 @@ private class CallChainPanel(
         }
         toolbar.add(refreshButton, BorderLayout.EAST)
         northPanel.add(toolbar)
+
+        val searchPanel = JPanel(FlowLayout(FlowLayout.LEFT, 8, 3))
+        searchPanel.border = BorderFactory.createTitledBorder(
+            "搜索调用链"
+        )
+        searchPanel.add(JLabel("关键字："))
+        searchField.toolTipText =
+            "搜索调用方/被调方的方法名、参数、返回类型、注释和类名；回车跳到下一个匹配"
+        searchField.document.addDocumentListener(
+            object : DocumentListener {
+                override fun insertUpdate(e: DocumentEvent) {
+                    onSearchChanged()
+                }
+
+                override fun removeUpdate(e: DocumentEvent) {
+                    onSearchChanged()
+                }
+
+                override fun changedUpdate(e: DocumentEvent) {
+                    onSearchChanged()
+                }
+            }
+        )
+        searchField.addActionListener { navigateMatch(1) }
+        searchPanel.add(searchField)
+
+        prevMatchButton.addActionListener { navigateMatch(-1) }
+        searchPanel.add(prevMatchButton)
+        nextMatchButton.addActionListener { navigateMatch(1) }
+        searchPanel.add(nextMatchButton)
+        searchPanel.add(searchMatchLabel)
+        northPanel.add(searchPanel)
 
         val filterPanel = JPanel(
             FlowLayout(FlowLayout.LEFT, 10, 3)
@@ -1772,13 +1827,40 @@ private class CallChainPanel(
         lastElement?.let { analyze(it) }
     }
 
+    private fun onSearchChanged() {
+        canvas.setSearchQuery(searchField.text)
+        updateSearchMatchLabel()
+    }
+
+    private fun navigateMatch(delta: Int) {
+        if (searchField.text.isBlank()) {
+            return
+        }
+        canvas.navigateMatch(delta)
+        updateSearchMatchLabel()
+    }
+
+    private fun updateSearchMatchLabel() {
+        val total = canvas.matchCount()
+        searchMatchLabel.text = when {
+            searchField.text.isBlank() -> ""
+            total == 0 -> "无匹配"
+            else -> "${canvas.currentMatchPosition()} / $total"
+        }
+    }
+
     /**
      * A previous result may have left the scroll pane far down/right.
      * A new snapshot starts at the diagram origin so class headers and the
-     * first invocation rows are visible immediately.
+     * first invocation rows are visible immediately, unless a search is
+     * active, in which case the current match is kept in view.
      */
     private fun resetCanvasViewport() {
-        scrollPane.viewport.viewPosition = Point(0, 0)
+        if (searchField.text.isNotBlank() && canvas.matchCount() > 0) {
+            canvas.scrollToCurrentMatch()
+        } else {
+            scrollPane.viewport.viewPosition = Point(0, 0)
+        }
         scrollPane.revalidate()
         scrollPane.repaint()
     }
@@ -1910,6 +1992,7 @@ private class CallChainPanel(
                                     truncated = false,
                                 )
                             )
+                            updateSearchMatchLabel()
                             resetCanvasViewport()
                             status.text = if (element.isValid) {
                                 "当前功能仅支持项目内 Java 方法"
@@ -1918,6 +2001,7 @@ private class CallChainPanel(
                             }
                         } else {
                             canvas.setSnapshot(snapshot)
+                            updateSearchMatchLabel()
                             resetCanvasViewport()
 
                             val suffix = buildString {
@@ -1979,14 +2063,28 @@ private class CallChainCanvas(
         val bounds: Rectangle,
     )
 
+    private enum class MatchHighlight {
+        NONE,
+        MATCH,
+        CURRENT,
+        DIM,
+    }
+
     private var snapshot: ChainSnapshot? = null
 
     private val participantIndices = HashMap<String, Int>()
+    private val participantNames = HashMap<String, String>()
     private var participantXs = IntArray(0)
     private var hits: List<Hit> = emptyList()
     private var preferred = Dimension(1100, 600)
     private var lineStart = 0
     private var rowCount = 0
+
+    private var searchQuery = ""
+    private var matches: List<SequenceEvent> = emptyList()
+    private val matchedIndices = HashSet<Int>()
+    private var currentMatch = -1
+    private var currentMatchIndex = -1
 
     private val headerHeight = 62
     private val rowHeight = 72
@@ -2047,18 +2145,115 @@ private class CallChainCanvas(
     fun setSnapshot(value: ChainSnapshot) {
         snapshot = value
         layoutDiagram(value)
+        rebuildMatches()
         revalidate()
         repaint()
+    }
+
+    /** Search covers both sides of a call plus everything visible about them. */
+    fun setSearchQuery(text: String) {
+        val normalized = text.trim()
+        if (normalized == searchQuery) {
+            return
+        }
+        searchQuery = normalized
+        rebuildMatches()
+        if (matches.isNotEmpty()) {
+            scrollToCurrentMatch()
+        }
+        repaint()
+    }
+
+    fun matchCount(): Int = matches.size
+
+    fun currentMatchPosition(): Int {
+        return if (currentMatch in matches.indices) currentMatch + 1 else 0
+    }
+
+    fun navigateMatch(delta: Int) {
+        if (matches.isEmpty()) {
+            return
+        }
+        currentMatch = (currentMatch + delta + matches.size) % matches.size
+        currentMatchIndex = matches[currentMatch].index
+        scrollToCurrentMatch()
+        repaint()
+    }
+
+    fun scrollToCurrentMatch() {
+        val scrollPane = SwingUtilities.getAncestorOfClass(
+            JScrollPane::class.java,
+            this,
+        ) as? JScrollPane ?: return
+        val event = matches.getOrNull(currentMatch) ?: return
+        val viewport = scrollPane.viewport
+        val x = xOf(event.callerId) ?: xOf(event.calleeId) ?: 0
+        val y = lineStart + (event.index + 1) * rowHeight
+        viewport.viewPosition = Point(
+            (x - viewport.width / 2).coerceAtLeast(0),
+            (y - viewport.height / 2).coerceAtLeast(0),
+        )
+    }
+
+    private fun rebuildMatches() {
+        matchedIndices.clear()
+        if (searchQuery.isBlank()) {
+            matches = emptyList()
+            currentMatch = -1
+            currentMatchIndex = -1
+            return
+        }
+
+        val needle = searchQuery.toLowerCase()
+        matches = snapshot?.events?.filter { eventMatches(it, needle) }
+            ?: emptyList()
+        for (event in matches) {
+            matchedIndices.add(event.index)
+        }
+        currentMatch = if (matches.isEmpty()) -1 else 0
+        currentMatchIndex = matches.getOrNull(0)?.index ?: -1
+    }
+
+    private fun eventMatches(event: SequenceEvent, needle: String): Boolean {
+        val fields = arrayOf(
+            event.callerMethod,
+            event.callerParams,
+            event.callerCommentFull,
+            event.calleeMethod,
+            event.calleeParams,
+            event.calleeCommentFull,
+            event.returnType,
+            participantNames[event.callerId].orEmpty(),
+            participantNames[event.calleeId].orEmpty(),
+        )
+        return fields.any { it.isNotEmpty() && it.toLowerCase().contains(needle) }
+    }
+
+    private fun highlightState(event: SequenceEvent): MatchHighlight {
+        if (searchQuery.isBlank()) {
+            return MatchHighlight.NONE
+        }
+        if (event.index == currentMatchIndex) {
+            return MatchHighlight.CURRENT
+        }
+        return if (matchedIndices.contains(event.index)) {
+            MatchHighlight.MATCH
+        } else {
+            MatchHighlight.DIM
+        }
     }
 
     private fun layoutDiagram(value: ChainSnapshot) {
         val count = value.participants.size
         participantIndices.clear()
+        participantNames.clear()
         participantXs = IntArray(count)
 
         for (index in 0 until count) {
             val participant = value.participants[index]
             participantIndices[participant.id] = index
+            participantNames[participant.id] =
+                "${participant.className} ${participant.simpleName}"
             participantXs[index] =
                 leftPadding + index * columnWidth + columnWidth / 2
         }
@@ -2407,7 +2602,13 @@ private class CallChainCanvas(
             val callerX = xOf(event.callerId) ?: continue
             val calleeX = xOf(event.calleeId) ?: continue
 
-            val color = if (event.cycle) CYCLE_COLOR else CALL_COLOR
+            val highlight = highlightState(event)
+            val color = when {
+                event.cycle -> CYCLE_COLOR
+                highlight == MatchHighlight.CURRENT -> CURRENT_MATCH_COLOR
+                highlight == MatchHighlight.DIM -> DIM_LINE_COLOR
+                else -> CALL_COLOR
+            }
             g2.color = color
 
             val label = labelFor(event)
@@ -2420,6 +2621,7 @@ private class CallChainCanvas(
                     x = callerX + 55,
                     y = y - 9,
                     bold = false,
+                    highlight = highlight,
                 )
             } else {
                 val direction = if (calleeX > callerX) 1 else -1
@@ -2439,6 +2641,7 @@ private class CallChainCanvas(
                     x = (callerX + calleeX) / 2 - labelWidth / 2,
                     y = y - 9,
                     bold = true,
+                    highlight = highlight,
                 )
             }
 
@@ -2468,7 +2671,13 @@ private class CallChainCanvas(
                 continue
             }
 
-            val color = if (event.cycle) CYCLE_COLOR else RETURN_COLOR
+            val highlight = highlightState(event)
+            val color = when {
+                event.cycle -> CYCLE_COLOR
+                highlight == MatchHighlight.CURRENT -> CURRENT_MATCH_COLOR
+                highlight == MatchHighlight.DIM -> DIM_LINE_COLOR
+                else -> RETURN_COLOR
+            }
             g2.color = color
 
             if (event.selfCall) {
@@ -2503,6 +2712,7 @@ private class CallChainCanvas(
                     x = labelX,
                     y = y - 5,
                     bold = false,
+                    highlight = highlight,
                 )
             }
         }
@@ -2539,23 +2749,44 @@ private class CallChainCanvas(
         x: Int,
         y: Int,
         bold: Boolean,
+        highlight: MatchHighlight = MatchHighlight.NONE,
     ) {
         g.font = if (bold) labelBoldFont else labelFont
         val metrics = g.fontMetrics
         val width = metrics.stringWidth(text)
         val height = metrics.height
+        val boxX = x - 4
+        val boxY = y - height + 3
+        val boxWidth = width + 8
+        val boxHeight = height + 3
 
-        g.color = BACKGROUND
-        g.fillRoundRect(
-            x - 4,
-            y - height + 3,
-            width + 8,
-            height + 3,
-            5,
-            5,
-        )
+        val background = when (highlight) {
+            MatchHighlight.CURRENT -> CURRENT_MATCH_BACKGROUND
+            MatchHighlight.MATCH -> MATCH_BACKGROUND
+            else -> BACKGROUND
+        }
+        g.color = background
+        g.fillRoundRect(boxX, boxY, boxWidth, boxHeight, 5, 5)
 
-        g.color = TEXT_COLOR
+        if (highlight == MatchHighlight.MATCH ||
+            highlight == MatchHighlight.CURRENT
+        ) {
+            val oldStroke = g.stroke
+            g.stroke = BAR_STROKE
+            g.color = if (highlight == MatchHighlight.CURRENT) {
+                CURRENT_MATCH_COLOR
+            } else {
+                MATCH_BORDER_COLOR
+            }
+            g.drawRoundRect(boxX, boxY, boxWidth, boxHeight, 5, 5)
+            g.stroke = oldStroke
+        }
+
+        g.color = if (highlight == MatchHighlight.DIM) {
+            DIM_TEXT_COLOR
+        } else {
+            TEXT_COLOR
+        }
         g.drawString(text, x, y)
     }
 
@@ -2655,6 +2886,12 @@ private class CallChainCanvas(
         val CYCLE_COLOR = Color(0xD9, 0x77, 0x06)
         val CYCLE_BAR_COLOR = Color(0xFE, 0xE2, 0xC2)
         val DEPTH_COLOR = Color(0x8B, 0x95, 0xA5)
+        val MATCH_BACKGROUND = Color(0xFF, 0xF3, 0xC4)
+        val MATCH_BORDER_COLOR = Color(0xD9, 0xA4, 0x1B)
+        val CURRENT_MATCH_BACKGROUND = Color(0xFF, 0xD5, 0x4F)
+        val CURRENT_MATCH_COLOR = Color(0xC2, 0x6A, 0x00)
+        val DIM_TEXT_COLOR = Color(0xA8, 0xB2, 0xBE)
+        val DIM_LINE_COLOR = Color(0xCF, 0xD6, 0xDE)
 
         val LIFELINE_STROKE = BasicStroke(
             1f,
